@@ -15,9 +15,13 @@ $stubs = Join-Path $work 'stubs'
 New-Item -ItemType Directory -Path $stubs | Out-Null
 Set-Content -Path (Join-Path $stubs 'npx.cmd') -Encoding ASCII -Value "@node ""$root\tests\stub-npx.js"" %*"
 
+$npxEntry = Join-Path $stubs 'node_modules\npm\bin\npx-cli.js'
+New-Item -ItemType Directory -Path (Split-Path -Parent $npxEntry) | Out-Null
+Copy-Item -LiteralPath (Join-Path $root 'tests\stub-npx.js') -Destination $npxEntry
+
 $script:pass = 0; $script:fail = 0
 
-function Invoke-Tool([string]$dir, [string[]]$arguments, [hashtable]$extraEnv = @{}) {
+function Invoke-Tool([string]$dir, [string[]]$arguments, [hashtable]$extraEnv = @{}, [string]$command = '') {
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $calls = Join-Path $work ('calls-' + [guid]::NewGuid() + '.txt'); Set-Content -Path $calls -Value $null
     $errFile = Join-Path $work ('err-' + [guid]::NewGuid() + '.txt')
@@ -29,7 +33,12 @@ function Invoke-Tool([string]$dir, [string[]]$arguments, [hashtable]$extraEnv = 
     try {
         $env:PATH = "$stubs;$nodeDir;$env:SystemRoot\System32;$env:SystemRoot"; $env:CALLS = $calls
         foreach ($k in $extraEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $extraEnv[$k]) }
-        $out = (& $shell -NoProfile -ExecutionPolicy Bypass -File $tool @arguments 2>$errFile | Out-String).Trim()
+        $out = if ($command) {
+            (& $shell -NoProfile -ExecutionPolicy Bypass -Command $command 2>$errFile | Out-String).Trim()
+        }
+        else {
+            (& $shell -NoProfile -ExecutionPolicy Bypass -File $tool @arguments 2>$errFile | Out-String).Trim()
+        }
         $code = $LASTEXITCODE
     }
     finally {
@@ -87,6 +96,25 @@ try {
     $r = Invoke-Tool $n @((Join-Path $d 'My Demo (take 2).mp4'), '-o', 'notes\demo.md', '-Output', 'assets\videos\demo')
     $ntext = if (Test-Path (Join-Path $n 'notes\demo.md')) { Get-Content -Raw (Join-Path $n 'notes\demo.md') } else { '' }
     Check '-Output puts the bundle elsewhere, links follow' ($ntext.Contains('](../assets/videos/demo/frames/000000006000.jpg)')) $r
+
+    $title = 'Click "Save" now'
+    $source = Join-Path $d 'My Demo (take 2).mp4'
+    $captions = Join-Path $d 'demo.vtt'
+    $argsLog = Join-Path $work 'quoted-title-args.json'
+    # Read the title in the child session so its own startup arguments cannot alter it.
+    $r = Invoke-Tool (Join-Path $work 'quoted-title') @() @{
+        V2M_TEST_TOOL = $tool; V2M_TEST_SOURCE = $source; V2M_TEST_TITLE = $title
+        V2M_TEST_CAPTIONS = $captions; V2M_TEST_ARGS_LOG = $argsLog
+    } -command '& $env:V2M_TEST_TOOL $env:V2M_TEST_SOURCE -Title $env:V2M_TEST_TITLE -Transcript $env:V2M_TEST_CAPTIONS -Json; exit $LASTEXITCODE'
+    $actualArgs = if (Test-Path -LiteralPath $argsLog) { Get-Content -Raw -LiteralPath $argsLog | ConvertFrom-Json }
+    $titleIndex = [array]::IndexOf(@($actualArgs), '--title')
+    Check 'Clipy receives literal quotes and separate source and caption arguments' ($titleIndex -ge 0 -and $actualArgs[4] -ceq $source -and $actualArgs[($titleIndex + 1)] -ceq $title -and $actualArgs[($titleIndex + 2)] -eq '--transcript' -and $actualArgs[($titleIndex + 3)] -ceq $captions) $r
+    $o = $null; try { $o = $r.Out | ConvertFrom-Json } catch { $o = $null }
+    Check '-Json preserves literal quotes in the title' ($r.Code -eq 0 -and $o.ok -and $o.title -ceq $title) $r
+    $heading = "# $title"
+    $quotedMarkdown = if ($o.ok) { Get-Content -LiteralPath $o.markdown }
+    $quotedArec = if ($o.ok) { Get-Content -LiteralPath (Join-Path $o.bundle 'recording.arec') }
+    Check 'the generated Markdown and recording.arec preserve the quoted heading' (($quotedMarkdown -ccontains $heading) -and ($quotedArec -ccontains $heading)) $r
 
     $f = Join-Path $work 'f'
     $r = Invoke-Tool $f @('https://www.youtube.com/watch?v=abcdefghijk') @{ STUB_MODE = 'fail' }

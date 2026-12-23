@@ -82,8 +82,10 @@ Environment:
     }
 
     if (-not $Source) { return (Fail 'give a YouTube link, a Loom link or a video file (see -Help)' -exitCode 2) }
-    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return (Fail 'Node.js 18.17 or later is needed: https://nodejs.org') }
-    if (-not (Get-Command npx -ErrorAction SilentlyContinue)) { return (Fail 'npx was not found. It ships with Node.js: https://nodejs.org') }
+    $node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $node) { return (Fail 'Node.js 18.17 or later is needed: https://nodejs.org') }
+    $npx = Get-Command npx -CommandType Application, ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $npx) { return (Fail 'npx was not found. It ships with Node.js: https://nodejs.org') }
 
     $isUrl = $Source -match '^https?://'
     if (-not $isUrl -and -not (Test-Path -LiteralPath $Source -PathType Leaf)) { return (Fail "no such file: $Source") }
@@ -126,7 +128,32 @@ Environment:
         if ($Transcript) { $cliArgs += @('--transcript', (Resolve-Full $Transcript)) }
 
         if (-not $Json) { [Console]::Error.WriteLine("Turning $Source into Markdown with the Clipy CLI...") }
-        $raw = (@() | & npx @cliArgs) -join "`n"
+        $executable = $npx.Source
+        if ([System.IO.Path]::GetExtension($executable) -in @('.cmd', '.bat', '.ps1')) {
+            # Run npm's entry point directly, without a Windows shell shim.
+            $entry = Join-Path (Split-Path -Parent $executable) 'node_modules/npm/bin/npx-cli.js'
+            if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) {
+                $entry = Join-Path (Split-Path -Parent $node.Source) 'node_modules/npm/bin/npx-cli.js'
+                if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) {
+                    return (Fail 'npx-cli.js was not found next to npx or Node.js. Check your npm installation.')
+                }
+            }
+            $executable = $node.Source
+            $cliArgs = @($entry) + $cliArgs
+        }
+
+        # ASCII stdin keeps the argument array out of PowerShell's native command line.
+        $request = ConvertTo-Json -InputObject @{ file = $executable; args = $cliArgs } -Compress
+        $payload = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($request))
+        $launcher = @'
+const fs = require('fs');
+const { spawnSync } = require('child_process');
+const { file, args } = JSON.parse(Buffer.from(fs.readFileSync(0, 'utf8'), 'base64'));
+const result = spawnSync(file, args, { stdio: ['ignore', 'inherit', 'inherit'] });
+if (result.error) console.error(result.error.message);
+process.exitCode = result.status ?? 1;
+'@
+        $raw = ($payload | & $node.Source -e $launcher) -join "`n"
         $status = $LASTEXITCODE
 
         if (-not $raw.Trim()) { return (Fail "the Clipy CLI printed nothing (exit $status). Run it by hand to see why: npx @clipy/cli context import <video>") }
